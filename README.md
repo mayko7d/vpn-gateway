@@ -6,7 +6,17 @@ El estado de avance se trackea en [`GOALS.md`](GOALS.md).
 
 ---
 
-## Instalación en otro contenedor (script interactivo)
+## Instalación en otro contenedor (una línea)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mayko7d/vpn-gateway/main/install.sh | sudo bash
+```
+
+El script se descarga a sí mismo los archivos del repo (`files/`), hace **todas las
+preguntas por la terminal** (funciona colgado de `curl | bash`) y al final imprime
+URL del panel, credenciales y notas para RouterOS.
+
+Alternativa con checkout:
 
 ```bash
 git clone https://github.com/mayko7d/vpn-gateway.git
