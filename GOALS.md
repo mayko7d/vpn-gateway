@@ -14,7 +14,7 @@
 | G6 | NAT eth1→tun0 + ip_forward + reglas fail-closed activas | ☑ | `/etc/nftables.conf` + `/etc/sysctl.d/99-forward.conf`; verificado con `nft list ruleset` (forward + masquerade activos, `ip_forward=1`) |
 | G7 | Verificación desde cliente RouterOS (IP Proton, sin fugas, prueba de corte) | ⛔ | Depende de G5 + G6 + default-gw en RouterOS → 192.165.233.1 |
 | G8 | (Opcional) Watchdog systemd timer anti-fallo silencioso | ☐ | Fase 4 |
-| G9 | Herramienta web de monitoreo/reconexión/admin | ☑ | Panel Flask activo (`vpn-admin.service`, :8080, Basic auth): estado vivo (servicio + túnel vía socket management + IP pública vía túnel + log), edición de proxy/credenciales/perfil con regeneración de configs, control start/stop/restart. Probado: auth 401, guardado de proxy, validaciones, guardado de perfil. Mejoras pendientes: uptime histórico, TLS, SIGUSR1 |
+| G9 | Herramienta web de monitoreo/reconexión/admin | ☑ | Panel Flask activo (`vpn-admin.service`, :8080, Basic auth `admin`/`mya`): **gráfica de tráfico en tiempo real** (muestreo 2 s → `/api/traffic`, canvas sin dependencias), estado vivo (servicio + túnel vía management + IP pública + log), edición de proxy/credenciales/perfil con regeneración de configs, control start/stop/restart, e **instalador autocontenido servido en `/install.sh`**. Repo: `github.com/mayko7d/vpn-gateway` (público, sin secretos; `build.sh` regenera install.sh desde `files/`). Nota: `raw.githubusercontent.com` está bloqueado en esta red → bootstrap primario vía panel. |
 
 ## Acceso al panel web (Fase 5)
 

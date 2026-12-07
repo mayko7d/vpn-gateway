@@ -8,21 +8,29 @@ El estado de avance se trackea en [`GOALS.md`](GOALS.md).
 
 ## Instalación en otro contenedor (una línea)
 
+**Primaria (por LAN — no depende de GitHub, que puede estar bloqueado):**
+
 ```bash
+curl -fsSL http://192.168.27.15:8080/install.sh | sudo bash
+```
+
+El panel sirve el `install.sh` **autocontenido** (lleva todos los archivos
+embebidos como heredocs — `build.sh` los genera desde `files/`): hace todas
+las preguntas por la terminal vía `/dev/tty` (funciona colgado de `curl | bash`)
+y al final imprime URL del panel, credenciales y notas para RouterOS.
+
+**Alternativas:**
+
+```bash
+# GitHub (si raw.githubusercontent.com no está bloqueado en tu red)
 curl -fsSL https://raw.githubusercontent.com/mayko7d/vpn-gateway/main/install.sh | sudo bash
+
+# o con checkout del repo
+git clone https://github.com/mayko7d/vpn-gateway.git && cd vpn-gateway && sudo ./install.sh
 ```
 
-El script se descarga a sí mismo los archivos del repo (`files/`), hace **todas las
-preguntas por la terminal** (funciona colgado de `curl | bash`) y al final imprime
-URL del panel, credenciales y notas para RouterOS.
-
-Alternativa con checkout:
-
-```bash
-git clone https://github.com/mayko7d/vpn-gateway.git
-cd vpn-gateway
-sudo ./install.sh
-```
+> **Mantenimiento**: al cambiar cualquier archivo de `files/`, regenera el
+> instalador con `./build.sh` y commitea `install.sh`.
 
 `install.sh` pregunta paso a todo lo necesario:
 
@@ -231,9 +239,16 @@ túnel "vivo pero sin datos".
 `settings.json` (campo `web_pass`); se cambia desde el propio panel.
 
 **Funciones:**
+- **📈 Gráfica de tráfico del túnel en tiempo real** (arriba de todo): backend
+  muestrea `rx_bytes`/`tx_bytes` de tun0 cada 2 s → endpoint `/api/traffic`
+  (ring buffer ~10 min, sobrevive recargas); frontend dibuja en **canvas propio
+  sin dependencias** (sin CDNs): series RX (verde) / TX (azul), eje de velocidad
+  automático, valores actuales y totales. Con el túnel caído la línea baja a 0.
 - **Estado en vivo** (auto-refresh 5 s): servicio systemd, **estado real del túnel**
   vía socket `management 127.0.0.1:7505`, IP del túnel, **IP pública de salida
   comprobada a través del túnel**, regla LAN→tabla 100, `ip_forward` y tail del journal.
+- **Instalador servido en `/install.sh`** (sin auth): `install.sh` autocontenido
+  para replicar el contenedor con `curl | sudo bash`.
 - **Parámetros modificables**: proxy HTTP (on/off, host, puerto, usuario, contraseña),
   credenciales OpenVPN de Proton, credenciales/bind del panel → al guardar se
   regeneran `proton.conf`, `proxy.auth`, `proton.auth` y se reinicia el servicio.

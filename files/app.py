@@ -25,6 +25,8 @@ import secrets
 import socket
 import subprocess
 import threading
+import time
+from collections import deque
 
 from flask import Flask, Response, jsonify, render_template_string, request
 
@@ -263,6 +265,63 @@ def status_dict():
     }
 
 
+# ------------------------------------------------------------ trafico tunel
+# Muestreo cada2 s de los contadores de tun0 -> velocidad (B/s) en un ring
+# buffer de ~10 min. El frontend lo pinta en un canvas sin dependencias.
+_TRAFFIC = deque(maxlen=300)
+_traffic_lock = threading.Lock()
+_totals = {"rx": 0, "tx": 0}
+
+
+def _read_tun_counters():
+    try:
+        rx = int(open("/sys/class/net/tun0/statistics/rx_bytes").read())
+        tx = int(open("/sys/class/net/tun0/statistics/tx_bytes").read())
+        return rx, tx
+    except OSError:
+        return None
+
+
+def _traffic_sampler():
+    prev = None
+    while True:
+        now = time.time()
+        c = _read_tun_counters()
+        with _traffic_lock:
+            if c is None:
+                # tun0 caido: se registra tramo en cero (se ve en la grafica)
+                _TRAFFIC.append({"t": int(now), "rx": 0, "tx": 0})
+                prev = None
+            else:
+                rx, tx = c
+                _totals["rx"], _totals["tx"] = rx, tx
+                if prev is not None and now > prev[0]:
+                    dt = now - prev[0]
+                    drx, dtx = rx - prev[1], tx - prev[2]
+                    _TRAFFIC.append({
+                        "t": int(now),
+                        # contadores negativos = tunel recreado -> cuenta0
+                        "rx": max(0, int(drx / dt)),
+                        "tx": max(0, int(dtx / dt)),
+                    })
+                prev = (now, rx, tx)
+        time.sleep(2)
+
+
+threading.Thread(target=_traffic_sampler, daemon=True).start()
+
+
+@app.get("/api/traffic")
+def api_traffic():
+    """Series de velocidad del tunel (B/s) + totales, para la grafica."""
+    with _traffic_lock:
+        return jsonify({
+            "points": list(_TRAFFIC),
+            "rx_total": _totals["rx"],
+            "tx_total": _totals["tx"],
+        })
+
+
 # ------------------------------------------------------------------- autenticación
 def check_auth(user, pwd):
     s = load_settings()
@@ -271,7 +330,7 @@ def check_auth(user, pwd):
 
 @app.before_request
 def require_auth():
-    if request.path == "/healthz":
+    if request.path in ("/healthz", "/install.sh"):
         return None
     auth = request.authorization
     if not auth or not check_auth(auth.username or "", auth.password or ""):
@@ -287,6 +346,26 @@ def require_auth():
 @app.get("/healthz")
 def healthz():
     return "ok\n"
+
+
+@app.get("/install.sh")
+def serve_install():
+    """Instalador autocontenido servido por el propio panel (bootstrap LAN).
+
+    raw.githubusercontent.com está bloqueado en esta red, así que el panel es
+    la fuente primaria: curl -fsSL http://<ip-panel>:8080/install.sh | sudo bash
+    """
+    try:
+        with open("/opt/vpn-admin/install.sh", "rb") as f:
+            data = f.read()
+        return Response(
+            data,
+            mimetype="text/x-sh",
+            headers={"Content-Disposition": "attachment; filename=install.sh"},
+        )
+    except OSError:
+        return Response("# install.sh no disponible\n", status=404,
+                        mimetype="text/plain")
 
 
 @app.get("/")
@@ -446,6 +525,22 @@ pre#log{background:#0d1117;border:1px solid var(--line);border-radius:8px;paddin
 <div class="sub">Gateway Proton VPN vía proxy HTTP — eth1 (RouterOS) → tun0</div>
 
 <div class="card">
+  <h2>📈 Tráfico del túnel <span class="mut" style="font-weight:400">— muestreo cada 2 s · últimos 10 min</span></h2>
+  <div class="grid">
+    <div class="kv"><div class="k">↓ Recibido (RX)</div><div class="v" id="trx">—</div></div>
+    <div class="kv"><div class="k">↑ Enviado (TX)</div><div class="v" id="ttx">—</div></div>
+    <div class="kv"><div class="k">Totales RX / TX</div><div class="v" id="ttot">—</div></div>
+    <div class="kv"><div class="k">Muestras</div><div class="v" id="tnpts">—</div></div>
+  </div>
+  <canvas id="chart" style="width:100%;height:190px;display:block"></canvas>
+  <div class="mut" style="margin-top:6px">
+    <span style="color:#3fb950">■</span> recibido &nbsp;&nbsp;
+    <span style="color:#58a6ff">■</span> enviado &nbsp;&nbsp;
+    (si el túnel está caído la línea baja a 0)
+  </div>
+</div>
+
+<div class="card">
   <h2>Estado</h2>
   <div class="grid">
     <div class="kv"><div class="k">Servicio protonvpn</div><div class="v" id="svc">…</div></div>
@@ -536,6 +631,77 @@ async function checkIp(){
   catch(e){$('pubip').textContent='error';}
 }
 
+function fmtRate(bps){
+  if(bps==null) return '—';
+  if(bps<1024) return Math.round(bps)+' B/s';
+  if(bps<1048576) return (bps/1024).toFixed(1)+' KB/s';
+  return (bps/1048576).toFixed(2)+' MB/s';
+}
+function fmtBytes(b){
+  if(b==null) return '—';
+  const u=['B','KB','MB','GB','TB']; let i=0,v=b;
+  while(v>=1024 && i<u.length-1){v/=1024;i++;}
+  return (v<10?v.toFixed(2):Math.round(v))+' '+u[i];
+}
+let chartPts=[];
+async function loadTraffic(){
+  try{
+    const d=await api('/api/traffic');
+    chartPts=d.points||[];
+    const last=chartPts[chartPts.length-1];
+    $('trx').textContent=last?fmtRate(last.rx):'—';
+    $('ttx').textContent=last?fmtRate(last.tx):'—';
+    $('ttot').textContent=fmtBytes(d.rx_total)+' / '+fmtBytes(d.tx_total);
+    $('tnpts').textContent=chartPts.length+' /300';
+    drawChart();
+  }catch(e){}
+}
+function drawChart(){
+  const cv=$('chart'); if(!cv) return;
+  const dpr=window.devicePixelRatio||1;
+  const w=cv.clientWidth||600, h=cv.clientHeight||190;
+  cv.width=w*dpr; cv.height=h*dpr;
+  const ctx=cv.getContext('2d'); ctx.setTransform(dpr,0,0,dpr,0,0);
+  ctx.clearRect(0,0,w,h);
+  const pad={l:56,r:8,t:10,b:20};
+  const iw=w-pad.l-pad.r, ih=h-pad.t-pad.b;
+  ctx.font='10px system-ui'; ctx.lineWidth=1;
+  if(chartPts.length<2){
+    ctx.fillStyle='#8b98a9'; ctx.font='12px system-ui';
+    ctx.fillText('Sin datos todavía (el muestreo empieza al cargar)…', pad.l, h/2);
+    return;
+  }
+  let max=0;
+  for(const p of chartPts){ max=Math.max(max,p.rx,p.tx); }
+  max=(max||1024)*1.15;
+  const n=chartPts.length;
+  const X=i=>pad.l+(n>1?iw*i/(n-1):0);
+  const Y=v=>pad.t+ih-(v/max)*ih;
+  // rejilla + etiquetas de velocidad
+  ctx.strokeStyle='#263140'; ctx.fillStyle='#8b98a9';
+  for(let g=0;g<=4;g++){
+    const v=max*g/4, y=Y(v);
+    ctx.beginPath(); ctx.moveTo(pad.l,y); ctx.lineTo(w-pad.r,y); ctx.stroke();
+    ctx.fillText(fmtRate(v),2,y+3);
+  }
+  // eje temporal
+  const hhmm=ts=>new Date(ts*1000).toTimeString().slice(0,8);
+  const t0=hhmm(chartPts[0].t), t1=hhmm(chartPts[n-1].t);
+  ctx.fillText(t0,pad.l,h-5);
+  ctx.fillText(t1,w-pad.r-ctx.measureText(t1).width,h-5);
+  // series (area + linea)
+  function series(key,color){
+    ctx.beginPath();
+    ctx.moveTo(X(0),Y(chartPts[0][key]));
+    for(let i=1;i<n;i++) ctx.lineTo(X(i),Y(chartPts[i][key]));
+    ctx.strokeStyle=color; ctx.lineWidth=1.6; ctx.stroke();
+    ctx.lineTo(X(n-1),pad.t+ih); ctx.lineTo(X(0),pad.t+ih); ctx.closePath();
+    ctx.fillStyle=color+'2b'; ctx.fill();
+  }
+  series('tx','#58a6ff');
+  series('rx','#3fb950');
+}
+
 async function ctl(action){
   try{const r=await api('/api/control',{method:'POST',
     headers:{'Content-Type':'application/json'},body:JSON.stringify({action})});
@@ -579,7 +745,8 @@ async function saveProfile(){
 
 (async()=>{ try{ $('profile').value=(await api('/api/profile')).profile; }catch(e){}
   try{ await loadCfg(); }catch(e){}
-  load(); setInterval(load,5000); })();
+  load(); setInterval(load,5000);
+  loadTraffic(); setInterval(loadTraffic,2000); })();
 </script>
 </body></html>
 """
