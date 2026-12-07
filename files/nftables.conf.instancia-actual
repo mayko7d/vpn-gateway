@@ -1,0 +1,46 @@
+#!/usr/sbin/nft -f
+
+flush ruleset
+
+# ---------------------------------------------------------------------------
+# Gateway VPN — filtrado
+#   eth0 = uplink (192.168.27.15)      eth1 = LAN RouterOS (192.165.233.1)
+#   tun0 = túnel Proton VPN
+# ---------------------------------------------------------------------------
+table inet filter {
+	chain input {
+		type filter hook input priority filter; policy accept;
+	}
+
+	chain forward {
+		type filter hook forward priority filter; policy accept;
+
+		# LAN (eth1) -> túnel VPN (tun0): permitir nuevos y establecidos
+		iifname "eth1" oifname "tun0" ct state new,established,related accept
+
+		# Túnel (tun0) -> LAN (eth1): respuestas del tráfico ya establecido
+		iifname "tun0" oifname "eth1" ct state established,related accept
+
+		# Red de gestión: la LAN puede alcanzar eth0 solo hacia la subred local
+		# (p. ej. RouterOS -> servicios del host Proxmox), nunca hacia Internet.
+		iifname "eth1" oifname "eth0" ip daddr 192.168.27.0/24 accept
+
+		# Anti-fuga (fail-closed): sin VPN no hay salida hacia el uplink.
+		# Si tun0 está caído, el tráfico de la LAN no sale por eth0.
+		iifname "eth1" oifname "eth0" drop
+	}
+
+	chain output {
+		type filter hook output priority filter; policy accept;
+	}
+}
+
+# ---------------------------------------------------------------------------
+# NAT: solo el tráfico de la LAN sale NATado por el túnel
+# ---------------------------------------------------------------------------
+table ip nat {
+	chain postrouting {
+		type nat hook postrouting priority srcnat; policy accept;
+		iifname "eth1" oifname "tun0" masquerade
+	}
+}

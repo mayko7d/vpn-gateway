@@ -1,0 +1,591 @@
+#!/usr/bin/env python3
+"""
+VPN Admin — panel web sencillo para el gateway VPN (Proton VPN + proxy HTTP).
+
+Funciones:
+  - Estado en vivo: servicio systemd, estado real del túnel (socket management),
+    IP del túnel, IP pública de salida (vía túnel), log reciente.
+  - Parámetros editables: proxy (host/puerto/credenciales), credenciales
+    OpenVPN de Proton, credenciales y bind del propio panel.
+  - Perfil .ovpn editable (se regenera /etc/openvpn/proton.conf).
+  - Control: iniciar / detener / reiniciar el servicio protonvpn.
+
+Archivos:
+  /opt/vpn-admin/settings.json     parámetros (600)
+  /etc/openvpn/proton-profile.ovpn perfil base del usuario
+  /etc/openvpn/proton.conf         generado (perfil + bloque vpn-admin)
+  /etc/openvpn/{proxy,proton}.auth generados (2 líneas: usuario / contraseña)
+
+Se ejecuta como servicio systemd `vpn-admin.service` (root).
+"""
+import json
+import os
+import re
+import secrets
+import socket
+import subprocess
+import threading
+
+from flask import Flask, Response, jsonify, render_template_string, request
+
+BASE = "/opt/vpn-admin"
+SETTINGS_FILE = os.path.join(BASE, "settings.json")
+PROFILE_FILE = "/etc/openvpn/proton-profile.ovpn"
+CONF_FILE = "/etc/openvpn/proton.conf"
+PROXY_AUTH = "/etc/openvpn/proxy.auth"
+PROTON_AUTH = "/etc/openvpn/proton.auth"
+UNIT = "protonvpn"
+MGMT = ("127.0.0.1", 7505)
+
+DEFAULTS = {
+    "bind_host": "0.0.0.0",
+    "bind_port": 8080,
+    "web_user": "admin",
+    "web_pass": "",
+    "proxy_enabled": False,
+    "proxy_host": "",
+    "proxy_port": 8080,
+    "proxy_user": "",
+    "proxy_pass": "",
+    "proton_user": "",
+    "proton_pass": "",
+}
+
+app = Flask(__name__)
+
+
+# ----------------------------------------------------------------- utilidades
+def load_settings():
+    s = dict(DEFAULTS)
+    try:
+        with open(SETTINGS_FILE, encoding="utf-8") as f:
+            s.update(json.load(f))
+    except (OSError, ValueError):
+        pass
+    if not s.get("web_pass"):                     # primera ejecución
+        s["web_pass"] = secrets.token_urlsafe(10)
+        save_settings(s)
+    return s
+
+
+def save_settings(s):
+    os.makedirs(BASE, exist_ok=True)
+    tmp = SETTINGS_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(s, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp, SETTINGS_FILE)
+    os.chmod(SETTINGS_FILE, 0o600)
+
+
+def read_file(path, default=""):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return default
+
+
+def write_file(path, content):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(content)
+    os.replace(tmp, path)
+
+
+def run(cmd, timeout=30):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, (p.stdout + p.stderr).strip()
+    except Exception as e:                        # noqa: BLE001
+        return 1, str(e)
+
+
+# ----------------------------------------------------- generación de configs
+# Directivas que este panel gestiona (se eliminan del perfil base para
+# evitar duplicados/conflictos; se reañaden en el bloque generado).
+PROFILE_STRIP = re.compile(
+    r"^\s*(up|down|route-up|ipchange|client-connect|tls-verify|"
+    r"auth-user-pass|http-proxy|socks-proxy|redirect-gateway|"
+    r"management|script-security)\b"
+)
+
+
+def transform_profile(text):
+    lines = [ln for ln in text.splitlines() if not PROFILE_STRIP.match(ln)]
+    return "\n".join(lines).strip() + "\n"
+
+
+def build_block(s):
+    lines = [
+        "# --- BEGIN vpn-admin (generado automáticamente; no editar) ---",
+        "auth-user-pass /etc/openvpn/proton.auth",
+        "auth-nocache",
+    ]
+    if s.get("proxy_enabled") and s.get("proxy_host"):
+        # Proxy sin autenticación: sin argumento authfile (openvpn lo soporta)
+        auth_arg = " /etc/openvpn/proxy.auth" if s.get("proxy_user") else ""
+        lines += [
+            "http-proxy %s %d%s"
+            % (s["proxy_host"], int(s.get("proxy_port") or 0), auth_arg),
+            "http-proxy-retry",
+        ]
+    lines += [
+        "keepalive 10 60",
+        "persist-tun",
+        "persist-key",
+        "resolv-retry infinite",
+        "nobind",
+        # Solo la LAN (eth1) sale por el túnel (ver tun-up.sh); el tráfico
+        # propio del equipo y el proxy siguen directos por eth0.
+        'pull-filter ignore "redirect-gateway"',
+        "script-security 2",
+        "up /opt/vpn-admin/tun-up.sh",
+        "management 127.0.0.1 7505",
+        "# --- END vpn-admin ---",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def regenerate_conf():
+    s = load_settings()
+    profile = read_file(PROFILE_FILE)
+    if profile.strip() and "remote" in profile:
+        body = transform_profile(profile)
+    else:
+        body = "# (perfil aún no cargado desde el panel web)\n"
+    write_file(CONF_FILE, body + "\n" + build_block(s))
+    write_file(PROXY_AUTH, "%s\n%s\n" % (s.get("proxy_user", ""), s.get("proxy_pass", "")))
+    write_file(PROTON_AUTH, "%s\n%s\n" % (s.get("proton_user", ""), s.get("proton_pass", "")))
+    os.chmod(PROXY_AUTH, 0o600)
+    os.chmod(PROTON_AUTH, 0o600)
+
+
+# ------------------------------------------------------------ estado / control
+def mgmt_state():
+    """Estado real del túnel vía el socket management (127.0.0.1:7505)."""
+    try:
+        s = socket.create_connection(MGMT, timeout=3)
+        s.settimeout(3)
+        buf = b""
+        while b"OpenVPN Management Interface" not in buf and len(buf) < 8192:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        s.sendall(b"state\n")
+        data = b""
+        try:
+            while b"END" not in data and len(data) < 8192:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+        except socket.timeout:
+            pass  # sin END: seguimos con lo leído
+        try:
+            s.sendall(b"quit\n")
+            s.close()
+        except OSError:
+            pass
+        # El comando "state" responde CSV directo: ts,ESTADO,desc,ip_tun,remoto,puesto,...
+        # (con notificaciones activas vendría como ">STATE:csv"; se aceptan ambos).
+        rec = None
+        for ln in data.decode("utf-8", "replace").replace("\r", "").splitlines():
+            if ln.startswith(">STATE:"):
+                rec = ln[len(">STATE:"):]
+            elif ln and ln != "END" and "," in ln:
+                rec = ln
+        if not rec:
+            return None
+        f = rec.split(",")
+        out = {"state": f[1] if len(f) > 1 else "?"}
+        if out["state"] == "CONNECTED":
+            out["tun_ip"] = f[3] if len(f) > 3 else ""
+            out["server"] = "%s:%s" % (f[4], f[5]) if len(f) > 5 else ""
+        return out
+    except OSError:
+        return None
+
+
+def public_ip_via_tunnel():
+    """IP pública vista desde dentro del túnel (si hay túnel activo).
+
+    Intenta https://checkip.amazonaws.com/ y, si el rate-limit del túnel lo
+    impide, http://checkip.amazonaws.com/ (intercambio de ~5 paquetes, cabe
+    en el presupuesto de ~6 pps de la ruta directa hasta tener el proxy).
+    """
+    host = "checkip.amazonaws.com"
+    try:
+        ip = socket.gethostbyname(host)
+        run(["ip", "route", "replace", ip + "/32", "dev", "tun0"])
+        try:
+            for url, port in (("https://%s/" % host, 443),
+                              ("http://%s/" % host, 80)):
+                code, out = run([
+                    "curl", "-4", "-s", "-m", "8",
+                    "--resolve", "%s:%d:%s" % (host, port, ip),
+                    url,
+                ], timeout=20)
+                out = (out or "").strip()
+                if code == 0 and re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", out):
+                    return out
+        finally:
+            run(["ip", "route", "del", ip + "/32", "dev", "tun0"])
+    except Exception:                             # noqa: BLE001
+        pass
+    return None
+
+
+def status_dict():
+    _, svc = run(["systemctl", "is-active", UNIT])
+    _, started = run(["systemctl", "show", UNIT, "-p", "ActiveEnterTimestamp", "--value"])
+    _, fwd = run(["cat", "/proc/sys/net/ipv4/ip_forward"])
+    _, rules = run(["ip", "rule", "show"])
+    _, log = run(["journalctl", "-u", UNIT, "-n", "40", "--no-pager", "-o", "short-iso"])
+    st = mgmt_state()
+    return {
+        "service": svc or "unknown",
+        "started": started or "",
+        "tunnel": st,
+        # IP pública: comprobación manual (endpoint /api/public-ip) — el auto-check
+        # cada5s colapsaba el buffer de retransmisión del túnel y provocaba resets.
+        "public_ip": None,
+        "ip_forward": (fwd or "").strip(),
+        "lan_rule": "iif eth1" in (rules or ""),
+        "profile_loaded": bool(
+            read_file(PROFILE_FILE).strip()
+            and "remote" in read_file(PROFILE_FILE)
+        ),
+        "log": (log or "").splitlines(),
+    }
+
+
+# ------------------------------------------------------------------- autenticación
+def check_auth(user, pwd):
+    s = load_settings()
+    return bool(s.get("web_pass")) and user == s.get("web_user") and pwd == s.get("web_pass")
+
+
+@app.before_request
+def require_auth():
+    if request.path == "/healthz":
+        return None
+    auth = request.authorization
+    if not auth or not check_auth(auth.username or "", auth.password or ""):
+        return Response(
+            "Autenticación requerida\n",
+            status=401,
+            headers={"WWW-Authenticate": 'Basic realm="VPN Admin"'},
+        )
+    return None
+
+
+# ----------------------------------------------------------------------- rutas
+@app.get("/healthz")
+def healthz():
+    return "ok\n"
+
+
+@app.get("/")
+def index():
+    return render_template_string(PAGE)
+
+
+@app.get("/api/status")
+def api_status():
+    return jsonify(status_dict())
+
+
+@app.get("/api/public-ip")
+def api_public_ip():
+    """Comprobación bajo demanda de la IP pública saliendo por el túnel."""
+    st = mgmt_state()
+    if not st or st.get("state") != "CONNECTED":
+        return jsonify({"public_ip": None, "error": "Túnel no conectado"}), 400
+    return jsonify({"public_ip": public_ip_via_tunnel()})
+
+
+@app.get("/api/config")
+def api_config():
+    s = load_settings()
+    return jsonify({
+        "bind_host": s["bind_host"],
+        "bind_port": s["bind_port"],
+        "web_user": s["web_user"],
+        "proxy_enabled": bool(s["proxy_enabled"]),
+        "proxy_host": s["proxy_host"],
+        "proxy_port": s["proxy_port"],
+        "proxy_user": s["proxy_user"],
+        "proton_user": s["proton_user"],
+        "proxy_pass_set": bool(s["proxy_pass"]),
+        "proton_pass_set": bool(s["proton_pass"]),
+        "web_pass_set": bool(s["web_pass"]),
+    })
+
+
+@app.post("/api/config")
+def api_save_config():
+    b = request.get_json(silent=True) or {}
+    s = load_settings()
+    old_bind = (s["bind_host"], s["bind_port"])
+
+    s["bind_host"] = (b.get("bind_host") or "0.0.0.0").strip()
+    try:
+        s["bind_port"] = int(b.get("bind_port") or 8080)
+    except (TypeError, ValueError):
+        return jsonify({"error": "Puerto inválido"}), 400
+    s["web_user"] = (b.get("web_user") or s["web_user"]).strip()
+
+    s["proxy_enabled"] = bool(b.get("proxy_enabled"))
+    s["proxy_host"] = (b.get("proxy_host") or "").strip()
+    try:
+        s["proxy_port"] = int(b.get("proxy_port") or 0)
+    except (TypeError, ValueError):
+        return jsonify({"error": "Puerto de proxy inválido"}), 400
+    if b.get("proxy_user"):
+        s["proxy_user"] = b["proxy_user"].strip()
+
+    if b.get("proton_user"):
+        s["proton_user"] = b["proton_user"].strip()
+
+    # Contraseñas: vacío = no cambiar
+    if b.get("proxy_pass"):
+        s["proxy_pass"] = b["proxy_pass"]
+    if b.get("proton_pass"):
+        s["proton_pass"] = b["proton_pass"]
+    if b.get("web_pass"):
+        s["web_pass"] = b["web_pass"]
+
+    if s["proxy_enabled"] and (not s["proxy_host"] or not s["proxy_port"]):
+        return jsonify({"error": "Proxy habilitado pero falta host o puerto"}), 400
+    if not s["proton_user"] or not s["proton_pass"]:
+        return jsonify({"error": "Faltan credenciales de Proton (usuario/contraseña)"}), 400
+
+    save_settings(s)
+    regenerate_conf()
+    run(["systemctl", "restart", UNIT])
+
+    msg = "Parámetros guardados y VPN reiniciada."
+    if (s["bind_host"], s["bind_port"]) != old_bind:
+        msg = "Parámetros guardados. El bind del panel cambió: reiniciando vpn-admin…"
+        threading.Timer(
+            0.8, lambda: run(["systemctl", "restart", "vpn-admin"])
+        ).start()
+    return jsonify({"ok": True, "message": msg})
+
+
+@app.get("/api/profile")
+def api_get_profile():
+    return jsonify({"profile": read_file(PROFILE_FILE)})
+
+
+@app.post("/api/profile")
+def api_save_profile():
+    b = request.get_json(silent=True) or {}
+    prof = (b.get("profile") or "").strip()
+    if not prof:
+        return jsonify({"error": "Perfil vacío"}), 400
+    if not re.search(r"^\s*remote\s", prof, re.M):
+        return jsonify({"error": "El perfil no contiene una directiva 'remote'"}), 400
+    write_file(PROFILE_FILE, prof + "\n")
+    regenerate_conf()
+    run(["systemctl", "restart", UNIT])
+    return jsonify({"ok": True, "message": "Perfil guardado y VPN reiniciada."})
+
+
+@app.post("/api/control")
+def api_control():
+    b = request.get_json(silent=True) or {}
+    action = b.get("action")
+    if action not in ("start", "stop", "restart"):
+        return jsonify({"error": "Acción no válida"}), 400
+    run(["systemctl", action, UNIT])
+    return jsonify({"ok": True, "message": {
+        "start": "Servicio iniciado.",
+        "stop": "Servicio detenido.",
+        "restart": "Servicio reiniciado (reconectando).",
+    }[action]})
+
+
+# ------------------------------------------------------------------ página HTML
+PAGE = r"""<!doctype html>
+<html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VPN Admin — Gateway</title>
+<style>
+:root{--bg:#0f141a;--card:#171e26;--line:#263140;--txt:#e6edf3;--mut:#8b98a9}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--txt);font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+.wrap{max-width:1020px;margin:0 auto;padding:20px}
+h1{font-size:20px;margin:0 0 4px}h2{font-size:15px;margin:0 0 12px;color:#c9d1d9}
+.sub{color:var(--mut);margin-bottom:18px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:16px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin-bottom:12px}
+.kv{background:#10161d;border:1px solid var(--line);border-radius:8px;padding:10px}
+.kv .k{color:var(--mut);font-size:12px}.kv .v{font-size:15px;font-weight:600;word-break:break-all}
+.badge{display:inline-block;padding:2px 9px;border-radius:20px;font-size:12px;font-weight:700}
+.ok{background:#1f6f31;color:#aff5b4}.bad{background:#6e2320;color:#ffd7d5}.mid{background:#5c4405;color:#f2cc60}
+button{background:#238636;border:0;color:#fff;padding:8px 14px;border-radius:7px;cursor:pointer;font-weight:600;font:inherit}
+button.alt{background:#30363d}button.danger{background:#b62324}
+label{display:block;color:var(--mut);font-size:12px;margin:10px 0 4px}
+input[type=text],input[type=password],input[type=number],textarea{width:100%;background:#0d1117;border:1px solid var(--line);color:var(--txt);border-radius:7px;padding:8px 10px;font:inherit}
+textarea{min-height:230px;font-family:ui-monospace,Menlo,monospace;font-size:12px;white-space:pre}
+.row{display:flex;gap:10px;flex-wrap:wrap}.row>div{flex:1;min-width:150px}
+.chk{display:flex;gap:8px;align-items:center;margin-top:12px;color:var(--txt);font-weight:600}
+pre#log{background:#0d1117;border:1px solid var(--line);border-radius:8px;padding:10px;height:210px;overflow:auto;font-size:12px;margin:0;white-space:pre-wrap}
+#toast{position:fixed;bottom:18px;right:18px;background:#1f6f31;color:#fff;padding:10px 16px;border-radius:8px;opacity:0;transition:.3s;max-width:360px;z-index:9}
+#toast.err{background:#b62324}
+.mut{color:var(--mut);font-size:12px}
+.btns{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+</style></head><body><div class="wrap">
+
+<h1>🛡 VPN Admin</h1>
+<div class="sub">Gateway Proton VPN vía proxy HTTP — eth1 (RouterOS) → tun0</div>
+
+<div class="card">
+  <h2>Estado</h2>
+  <div class="grid">
+    <div class="kv"><div class="k">Servicio protonvpn</div><div class="v" id="svc">…</div></div>
+    <div class="kv"><div class="k">Túnel</div><div class="v" id="tun">…</div></div>
+    <div class="kv"><div class="k">IP del túnel</div><div class="v" id="tunip">—</div></div>
+    <div class="kv"><div class="k">IP pública (vía túnel)</div><div class="v" id="pubip">—</div>
+      <button class="alt" style="margin-top:6px;padding:3px 8px;font-size:12px" onclick="checkIp()">comprobar</button></div>
+    <div class="kv"><div class="k">Regla LAN → tabla 100</div><div class="v" id="rule">…</div></div>
+    <div class="kv"><div class="k">ip_forward</div><div class="v" id="fwd">…</div></div>
+  </div>
+  <div class="btns">
+    <button onclick="ctl('restart')">🔄 Reconectar</button>
+    <button class="danger" onclick="ctl('stop')">⏹ Detener</button>
+    <button class="alt" onclick="ctl('start')">▶ Iniciar</button>
+    <button class="alt" onclick="load()">⟳ Actualizar</button>
+  </div>
+  <pre id="log">cargando…</pre>
+</div>
+
+<div class="card">
+  <h2>Parámetros</h2>
+  <form id="cfg">
+    <label class="chk"><input type="checkbox" id="proxy_enabled"> Usar proxy HTTP para la conexión VPN</label>
+    <div class="row">
+      <div><label>Proxy host</label><input type="text" id="proxy_host" placeholder="IP o dominio"></div>
+      <div><label>Puerto</label><input type="number" id="proxy_port" min="1" max="65535"></div>
+      <div><label>Usuario proxy</label><input type="text" id="proxy_user" autocomplete="off"></div>
+      <div><label>Contraseña proxy</label><input type="password" id="proxy_pass" placeholder="(sin cambiar)" autocomplete="new-password"></div>
+    </div>
+    <div class="row">
+      <div><label>Usuario OpenVPN Proton</label><input type="text" id="proton_user" autocomplete="off"></div>
+      <div><label>Contraseña Proton</label><input type="password" id="proton_pass" placeholder="(sin cambiar)" autocomplete="new-password"></div>
+    </div>
+    <hr style="border-color:#263140;border-style:dashed;margin:14px 0">
+    <div class="row">
+      <div><label>Usuario del panel</label><input type="text" id="web_user"></div>
+      <div><label>Contraseña del panel</label><input type="password" id="web_pass" placeholder="(sin cambiar)" autocomplete="new-password"></div>
+      <div><label>Bind host</label><input type="text" id="bind_host" placeholder="0.0.0.0"></div>
+      <div><label>Puerto panel</label><input type="number" id="bind_port" min="1" max="65535"></div>
+    </div>
+    <p class="mut">Vacío en las contraseñas = no cambiar. Guardar reinicia la VPN con la nueva configuración.</p>
+    <button type="submit">💾 Guardar parámetros</button>
+  </form>
+</div>
+
+<div class="card">
+  <h2>Perfil .ovpn (Proton — plataforma Router, protocolo TCP)</h2>
+  <textarea id="profile" spellcheck="false" placeholder="Pega aquí el contenido del .ovpn de Proton…"></textarea>
+  <p class="mut">Se regenera <code>/etc/openvpn/proton.conf</code> añadiendo el bloque de este panel
+  (proxy, auth, keepalive, rutas). Sin <code>redirect-gateway</code>: solo la LAN sale por el túnel.</p>
+  <button onclick="saveProfile()">💾 Guardar perfil y reconectar</button>
+</div>
+
+</div>
+<div id="toast"></div>
+<script>
+const $=id=>document.getElementById(id);
+function toast(m,err){const t=$('toast');t.textContent=m;t.className=err?'err':'';t.style.opacity=1;
+  clearTimeout(t._h);t._h=setTimeout(()=>t.style.opacity=0,4000);}
+async function api(path,opts){const r=await fetch(path,opts);let j={};
+  try{j=await r.json()}catch(e){j={error:await r.text()}}
+  if(!r.ok)throw new Error(j.error||('HTTP '+r.status));return j;}
+function badge(txt,cls){return '<span class="badge '+cls+'">'+txt+'</span>';}
+
+async function load(){
+  try{
+    const s=await api('/api/status');
+    $('svc').innerHTML = s.service==='active'?badge('ACTIVO','ok'):
+      s.service==='failed'?badge('FALLIDO','bad'):
+      s.service==='activating'?badge('REINTENTANDO','mid'):badge(s.service.toUpperCase(),'bad');
+    const st=s.tunnel&&s.tunnel.state;
+    $('tun').innerHTML = st==='CONNECTED'?badge('CONECTADO','ok'):
+      st?badge(st,'mid'):
+      (s.service==='active'||s.service==='activating')?badge('CONECTANDO…','mid'):
+      badge('SIN TÚNEL','bad');
+    $('tunip').textContent=(s.tunnel&&s.tunnel.tun_ip)||'—';
+    $('pubip').textContent=s.public_ip||'—';
+    $('rule').innerHTML=s.lan_rule?badge('OK','ok'):badge('NO','bad');
+    $('fwd').textContent=s.ip_forward==='1'?'1 ✓':'0 ✗';
+    $('log').textContent=(s.log||[]).join('\n')||'(sin log)';
+    $('log').scrollTop=$('log').scrollHeight;
+  }catch(e){ $('svc').innerHTML=badge('SIN RESPUESTA','bad'); }
+}
+
+async function checkIp(){
+  $('pubip').textContent='…';
+  try{const r=await api('/api/public-ip'); $('pubip').textContent=r.public_ip||'no disponible';}
+  catch(e){$('pubip').textContent='error';}
+}
+
+async function ctl(action){
+  try{const r=await api('/api/control',{method:'POST',
+    headers:{'Content-Type':'application/json'},body:JSON.stringify({action})});
+    toast(r.message);setTimeout(load,800);}catch(e){toast(e.message,true);}
+}
+
+async function loadCfg(){
+  const c=await api('/api/config');
+  $('proxy_enabled').checked=c.proxy_enabled;
+  $('proxy_host').value=c.proxy_host; $('proxy_port').value=c.proxy_port;
+  $('proxy_user').value=c.proxy_user; $('proton_user').value=c.proton_user;
+  $('web_user').value=c.web_user; $('bind_host').value=c.bind_host;
+  $('bind_port').value=c.bind_port;
+  $('proxy_pass').placeholder=c.proxy_pass_set?'(sin cambiar)':'(sin definir)';
+  $('proton_pass').placeholder=c.proton_pass_set?'(sin cambiar)':'(sin definir)';
+  $('web_pass').placeholder=c.web_pass_set?'(sin cambiar)':'(sin definir)';
+}
+
+$('cfg').addEventListener('submit',async ev=>{
+  ev.preventDefault();
+  const body={
+    proxy_enabled:$('proxy_enabled').checked,
+    proxy_host:$('proxy_host').value, proxy_port:$('proxy_port').value,
+    proxy_user:$('proxy_user').value, proxy_pass:$('proxy_pass').value,
+    proton_user:$('proton_user').value, proton_pass:$('proton_pass').value,
+    web_user:$('web_user').value, web_pass:$('web_pass').value,
+    bind_host:$('bind_host').value, bind_port:$('bind_port').value,
+  };
+  try{const r=await api('/api/config',{method:'POST',
+    headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    toast(r.message);$('proxy_pass').value='';$('proton_pass').value='';$('web_pass').value='';
+    setTimeout(load,1200);}catch(e){toast(e.message,true);}
+});
+
+async function saveProfile(){
+  try{const r=await api('/api/profile',{method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({profile:$('profile').value})});
+    toast(r.message);setTimeout(load,1500);}catch(e){toast(e.message,true);}
+}
+
+(async()=>{ try{ $('profile').value=(await api('/api/profile')).profile; }catch(e){}
+  try{ await loadCfg(); }catch(e){}
+  load(); setInterval(load,5000); })();
+</script>
+</body></html>
+"""
+
+
+if __name__ == "__main__":
+    cfg = load_settings()
+    regenerate_conf()
+    app.run(host=cfg["bind_host"], port=int(cfg["bind_port"]), threaded=True)

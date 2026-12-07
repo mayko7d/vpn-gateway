@@ -1,0 +1,9 @@
+# Secretos — NUNCA se suben al repo
+*.auth
+settings.json
+*.ovpn
+*.ocfg
+
+# Datos de la instancia
+/etc/
+*.log
