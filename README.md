@@ -65,8 +65,11 @@ curl -fsSL http://192.168.27.16:8080/install.sh -o /tmp/setup.sh && sudo bash /t
 (En el host se usa la forma con `-o` porque el script debe **empujarse a sí mismo**
 dentro del contenedor; si tienes el checkout: `sudo ./install.sh`)
 
-1. Pregunta VMID, hostname, **bridges, IP uplink + gateway e IP LAN**, RAM/disco/storage
-2. Valida **IP duplicada** (`arping -D`) *antes* de crear
+1. Muestra los puentes/interfaces del host y **pregunta cuál es la LAN
+   compartida** (obligatorio, sin default) y el de uplink (default = puente
+   de la ruta por defecto del host), con validación de existencia/distinción
+2. **Valida IP duplicada** (`arping -D`) *antes* de crear; luego IP uplink,
+   gateway, IP LAN, RAM/disco/storage
 3. `pct create` (IPs **persistidas** en pct config → no cambian ni se duplican
    al reiniciar) + `pct set -dev0 /dev/net/tun` + `pct start`
 4. Sube este mismo script (autocontenido) y el `.ovpn` al contenedor

@@ -79,12 +79,39 @@ if [ "${1:-}" != "--instalar" ] && command -v pct >/dev/null 2>&1 \
   fi
   prompt CTHOST "Hostname" "vpn-gateway"
 
-  prompt BR0 "Bridge para eth0 (uplink/internet)" "vmbr0"
+  # --- puentes: se listan los reales y se PREGUNTA cual es la LAN compartida
+  #     (obligatorio, sin default a ciegas); el uplink se detecta de la
+  #     ruta por defecto del host ---
+  BRIDGES=$(for d in /sys/class/net/*; do if [ -d "$d/bridge" ]; then basename "$d"; fi; done | tr '\n' ' ')
+  if [ -z "${BRIDGES// /}" ]; then
+    BRIDGES=$(ls /sys/class/net | tr '\n' ' ')
+    warn "No se detectaron puentes - interfaces disponibles: $BRIDGES"
+  fi
+  GW_DEV=$(ip route show default 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev") print $(i+1)}' | head -1)
   GW_DEF=$(ip route show default 2>/dev/null | awk '/default/{print $3; exit}')
-  prompt GW "Gateway para eth0 (vacio = el del host: ${GW_DEF:-ninguno})" "${GW_DEF:-}"
+  echo "  Puentes/interfaces del host: $BRIDGES"
+  [ -n "$GW_DEV" ] && echo "  El host sale a Internet por: $GW_DEV"
+
+  prompt BR1 "Bridge de la LAN COMPARTIDA (el que se reparte con RouterOS/contenedores)" ""
+  [ -n "${BR1:-}" ] || die "Tienes que indicar el bridge de la LAN compartida."
+  prompt BR0 "Bridge del UPLINK (Internet)" "${GW_DEV:-}"
+  [ -n "${BR0:-}" ] || die "Tienes que indicar el bridge de uplink."
+  if [ "$BR0" = "$BR1" ]; then
+    die "Uplink y LAN no pueden ser el mismo bridge ('$BR0')."
+  fi
+  for b in "$BR0" "$BR1"; do
+    if [ ! -e "/sys/class/net/$b" ]; then
+      die "El interface '$b' no existe en el host. Disponibles: $BRIDGES"
+    elif [ ! -d "/sys/class/net/$b/bridge" ]; then
+      warn "'$b' no parece un bridge (pct puede rechazarlo como bridge=...)"
+    fi
+  done
+  if [ -n "$GW_DEV" ] && [ "$BR1" = "$GW_DEV" ]; then
+    warn "Ojo: '$BR1' (la LAN compartida) es por donde el host sale a Internet."
+  fi
+  prompt GW "Gateway del uplink (vacio = el del host: ${GW_DEF:-ninguno})" "${GW_DEF:-}"
   prompt IP0 "IP uplink del contenedor en CIDR (ej. 192.168.27.16/24)" ""
   [ -n "${IP0:-}" ] || die "Falta la IP uplink (CIDR)."
-  prompt BR1 "Bridge para eth1 (LAN hacia RouterOS)" "vmbr1"
   prompt IP1 "IP LAN del contenedor en CIDR (ej. 192.168.137.1/24)" "192.168.137.1/24"
 
   prompt MEM    "RAM (MB)" "1024"
@@ -95,7 +122,7 @@ if [ "${1:-}" != "--instalar" ] && command -v pct >/dev/null 2>&1 \
   # anti-IP-duplicada ANTES de crear (el incidente de la .15)
   IP0_ADDR=${IP0%%/*}
   if command -v arping >/dev/null 2>&1; then
-    DUPN=$(arping -D -I "$BR0" -c 2 -w 3 "$IP0_ADDR" 2>/dev/null | awk '/Received/ {print $2}' || true)
+    DUPN=$(arping -D -I "$BR0" -c 2 -w 3 "$IP0_ADDR" 2>/dev/null | awk '/Received/{n=$0; sub(/.*Received/,"",n); sub(/[^0-9].*/,"",n); print n}' || true)
     if [ -n "$DUPN" ] && [ "$DUPN" -gt 0 ]; then
       warn "IP DUPLICADA: otro dispositivo ya responde por $IP0_ADDR en $BR0."
       prompt DUP_OK "¿Ya esta corregido en la red? Continuar? (s/N)" "N"
