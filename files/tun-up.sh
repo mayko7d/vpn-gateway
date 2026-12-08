@@ -45,4 +45,11 @@ fi
 # (solo se añade una vez; sobrevive a las reconexiones)
 ip rule show | grep -q "iif $LAN" || ip rule add iif "$LAN" lookup 100 priority 100
 
+# Ruta al LAN de clientes detrás de RouterOS (CLIENT_NET via LAN_PEER).
+# Sin ella las respuestas salen por el uplink (gateway que se "duerme"
+# periodicamente) y el panel deja de responder aunque esté vivo.
+if [ -n "${CLIENT_NET:-}" ] && [ -n "${LAN_PEER:-}" ]; then
+	ip route replace "$CLIENT_NET" via "$LAN_PEER" dev "$LAN"
+fi
+
 exit 0
