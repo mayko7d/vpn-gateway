@@ -18,7 +18,7 @@
 
 ## Acceso al panel web (Fase 5)
 
-- **URL**: `http://192.168.27.15:8080` (o desde tu máquina: `ssh -L 8080:127.0.0.1:8080 root@192.168.27.15` → `http://127.0.0.1:8080`)
+- **URL**: `http://192.168.27.16:8080` (o desde tu máquina: `ssh -L 8080:127.0.0.1:8080 root@192.168.27.16` → `http://127.0.0.1:8080`)
 - **Usuario**: `admin` · **Contraseña**: `mya` (también en `/opt/vpn-admin/settings.json` → `web_pass`; cambiable desde el panel)
 
 ## Bloqueos abiertos

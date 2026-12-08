@@ -11,7 +11,7 @@ El estado de avance se trackea en [`GOALS.md`](GOALS.md).
 **Primaria (por LAN — no depende de GitHub, que puede estar bloqueado):**
 
 ```bash
-curl -fsSL http://192.168.27.15:8080/install.sh | sudo bash
+curl -fsSL http://192.168.27.16:8080/install.sh | sudo bash
 ```
 
 El panel sirve el `install.sh` **autocontenido** (lleva todos los archivos
@@ -67,7 +67,7 @@ git clone https://github.com/mayko7d/vpn-gateway.git && cd vpn-gateway && sudo .
 | SO | Debian GNU/Linux 13 (trixie), root en LXC |
 | Kernel | `7.0.14-20-pve` (Proxmox VE) |
 | Identidad | `uid=0(root)` con capacidades completas, uid_map `0→100000` (LXC con mapeo) |
-| eth0 | **Uplink**: `192.168.27.15/24`, gw `192.168.27.12` (default route) |
+| eth0 | **Uplink**: `192.168.27.16/24`, gw `192.168.27.12` (default route) |
 | eth1 | **LAN hacia RouterOS**: `192.165.233.1/24`, sin gateway |
 | eth2 | **No existe** — la LAN compartida es eth1 (decisión del usuario) |
 | Red | systemd-networkd (`networkctl`), sin NetworkManager, sin escritorio |
@@ -93,7 +93,7 @@ Clientes LAN ──► RouterOS (contenedor vecino: DHCP/DNS/gestión de cliente
                         │
               openvpn (systemd: Restart=always)
                         │  http-proxy → proxy HTTP (CONNECT)
-                   eth0 192.168.27.15 ──► Internet ──► proxy ──► servidor Proton VPN (TCP/443)
+                   eth0 192.168.27.16 ──► Internet ──► proxy ──► servidor Proton VPN (TCP/443)
 ```
 
 - El **perfil Proton viaja por TCP** (obligatorio: el proxy HTTP solo transporta TCP con CONNECT).
@@ -266,7 +266,7 @@ túnel "vivo pero sin datos".
 | GET | `/healthz` | sonda sin auth |
 
 **Seguridad**: HTTP simple (sin TLS) → usar solo en red de gestión o vía
-túnel SSH (`ssh -L 8080:127.0.0.1:8080 root@192.168.27.15`). Bind y credenciales
+túnel SSH (`ssh -L 8080:127.0.0.1:8080 root@192.168.27.16`). Bind y credenciales
 configurables en el panel (cambio de bind reinicia `vpn-admin` automáticamente).
 
 **Pendientes de esta fase** (mejoras): historial de uptime en JSON + gráfica,

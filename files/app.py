@@ -631,11 +631,13 @@ async function checkIp(){
   catch(e){$('pubip').textContent='error';}
 }
 
-function fmtRate(bps){
+function fmtRate(bps){ // bytes/s -> megabits/s (unidad de red)
   if(bps==null) return '—';
-  if(bps<1024) return Math.round(bps)+' B/s';
-  if(bps<1048576) return (bps/1024).toFixed(1)+' KB/s';
-  return (bps/1048576).toFixed(2)+' MB/s';
+  const m = bps*8/1e6;
+  if(m>=10) return m.toFixed(1)+' Mbps';
+  if(m>=1) return m.toFixed(2)+' Mbps';
+  if(m>=0.01) return m.toFixed(3)+' Mbps';
+  return m.toFixed(4)+' Mbps';
 }
 function fmtBytes(b){
   if(b==null) return '—';
