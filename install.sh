@@ -119,21 +119,6 @@ if [ "${1:-}" != "--instalar" ] && command -v pct >/dev/null 2>&1 \
   prompt CORES  "vCores" "2"
   prompt ROOTGB "Disco root (GB)" "8"
 
-  # anti-IP-duplicada ANTES de crear (el incidente de la .15)
-  IP0_ADDR=${IP0%%/*}
-  if command -v arping >/dev/null 2>&1; then
-    DUPN=$(arping -D -I "$BR0" -c 2 -w 3 "$IP0_ADDR" 2>/dev/null | awk '/Received/{n=$0; sub(/.*Received/,"",n); sub(/[^0-9].*/,"",n); print n}' || true)
-    if [ -n "$DUPN" ] && [ "$DUPN" -gt 0 ]; then
-      warn "IP DUPLICADA: otro dispositivo ya responde por $IP0_ADDR en $BR0."
-      prompt DUP_OK "¿Ya esta corregido en la red? Continuar? (s/N)" "N"
-      [[ "$DUP_OK" =~ ^[sS] ]] || die "Corrige la IP y vuelve a ejecutar."
-    else
-      ok "Sin IP duplicada para $IP0_ADDR"
-    fi
-  else
-    warn "arping no disponible: validacion de duplicados omitida (apt install iputils-arping)"
-  fi
-
   STORE_DEF=$(pvesm status --content rootfs 2>/dev/null | awk 'NR>1 && $3=="active"{print $1; exit}')
   prompt STORAGE "Storage para rootfs y template" "${STORE_DEF:-local-lvm}"
   pveam update >/dev/null 2>&1 || true
@@ -1153,8 +1138,9 @@ echo "    (p.ej. Proxmox: pct set <VMID> -net0 name=eth0,bridge=<bridge>,ip=${WA
 echo "    Aqui NO se cambia, para que no se pierda al reiniciar."
 
 # Validacion anti-incidente: ¿otro dispositivo en la red tiene NUESTRA IP?
-# (IP duplicada = caché ARP de los clientes hacia la MAC equivocada = "web caida")
-DUPN=$(arping -D -I "$WAN" -c 2 -w 3 "${WAN_IP%%/*}" 2>/dev/null | awk '/Received/ {print $2}')
+# (IP duplicada = cache ARP de los clientes hacia la MAC equivocada = "web caida")
+# Corre DENTRO del contenedor (arping se instala con apt aqui; no toca Proxmox).
+DUPN=$(arping -D -I "$WAN" -c 2 -w 3 "${WAN_IP%%/*}" 2>/dev/null | awk '/Received/{n=$0; sub(/.*Received/,"",n); sub(/[^0-9].*/,"",n); print n}' || true)
 if [ -n "$DUPN" ] && [ "$DUPN" -gt 0 ]; then
   warn "IP DUPLICADA en la red: otro dispositivo responde por ${WAN_IP%%/*} !"
   warn "Sintoma: los clientes envian tus paquetes a la MAC equivocada y el"
