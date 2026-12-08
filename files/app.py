@@ -348,24 +348,32 @@ def healthz():
     return "ok\n"
 
 
-@app.get("/install.sh")
-def serve_install():
-    """Instalador autocontenido servido por el propio panel (bootstrap LAN).
-
-    raw.githubusercontent.com está bloqueado en esta red, así que el panel es
-    la fuente primaria: curl -fsSL http://<ip-panel>:8080/install.sh | sudo bash
-    """
+def _serve_script(name):
+    """Sirve un script del panel (bootstrap sin GitHub — raw está bloqueado)."""
     try:
-        with open("/opt/vpn-admin/install.sh", "rb") as f:
+        with open("/opt/vpn-admin/" + name, "rb") as f:
             data = f.read()
         return Response(
             data,
             mimetype="text/x-sh",
-            headers={"Content-Disposition": "attachment; filename=install.sh"},
+            headers={"Content-Disposition": "attachment; filename=" + name},
         )
     except OSError:
-        return Response("# install.sh no disponible\n", status=404,
+        return Response("# %s no disponible\n" % name, status=404,
                         mimetype="text/plain")
+
+
+@app.get("/install.sh")
+def serve_install():
+    """Instalador autocontenido con DOS modos:
+
+    - En el HOST de Proxmox (donde existe pct): crea el contenedor (IPs
+      persistentes, TUN -dev0, arranque) y lanza la instalacion dentro.
+    - Dentro de un contenedor: solo instala el gateway.
+
+    curl -fsSL http://<ip-panel>:8080/install.sh | sudo bash
+    """
+    return _serve_script("install.sh")
 
 
 @app.get("/")

@@ -4,9 +4,8 @@ flush ruleset
 
 # ---------------------------------------------------------------------------
 # Gateway VPN — filtrado
-#   @WAN_DEV@ = uplink (Internet / acceso al proxy)
-#   @LAN_DEV@ = LAN (hacia RouterOS)
-#   tun0      = túnel Proton VPN
+#   eth0 = uplink (192.168.27.15)      eth1 = LAN RouterOS (192.165.233.1)
+#   tun0 = túnel Proton VPN
 # ---------------------------------------------------------------------------
 table inet filter {
 	chain input {
@@ -16,19 +15,25 @@ table inet filter {
 	chain forward {
 		type filter hook forward priority filter; policy accept;
 
-		# LAN (@LAN_DEV@) -> túnel VPN (tun0): permitir nuevos y establecidos
-		iifname "@LAN_DEV@" oifname "tun0" ct state new,established,related accept
+		# IPv6: el tunel no tiene prefijo v6 -> rechazo RAPIDO con ICMPv6
+		# para que las apps caigan a IPv4 al instante (si no, el kernel los
+		# descarta en silencio y los clientes retransmiten sin parar).
+		iifname "@LAN_DEV@" oifname "tun0" meta nfproto ipv6 counter reject with icmpv6 admin-prohibited
+		iifname "tun0" oifname "@LAN_DEV@" meta nfproto ipv6 counter reject with icmpv6 admin-prohibited
 
-		# Túnel (tun0) -> LAN (@LAN_DEV@): respuestas del tráfico ya establecido
-		iifname "tun0" oifname "@LAN_DEV@" ct state established,related accept
+		# LAN (eth1) -> túnel VPN (tun0): permitir nuevos y establecidos
+		iifname "@LAN_DEV@" oifname "tun0" ct state new,established,related counter accept
 
-		# Red de gestión: la LAN puede alcanzar el uplink solo hacia la subred
-		# local (p. ej. RouterOS -> servicios del host), nunca hacia Internet.
-		iifname "@LAN_DEV@" oifname "@WAN_DEV@" ip daddr @MGMT_NET@ accept
+		# Túnel (tun0) -> LAN (eth1): respuestas del tráfico ya establecido
+		iifname "tun0" oifname "@LAN_DEV@" ct state established,related counter accept
+
+		# Red de gestión: la LAN puede alcanzar eth0 solo hacia la subred local
+		# (p. ej. RouterOS -> servicios del host Proxmox), nunca hacia Internet.
+		iifname "@LAN_DEV@" oifname "@WAN_DEV@" ip daddr @MGMT_NET@ counter accept
 
 		# Anti-fuga (fail-closed): sin VPN no hay salida hacia el uplink.
-		# Si tun0 está caído, el tráfico de la LAN no sale por @WAN_DEV@.
-		iifname "@LAN_DEV@" oifname "@WAN_DEV@" drop
+		# Si tun0 está caído, el tráfico de la LAN no sale por eth0.
+		iifname "@LAN_DEV@" oifname "@WAN_DEV@" counter drop
 	}
 
 	chain output {
@@ -42,6 +47,6 @@ table inet filter {
 table ip nat {
 	chain postrouting {
 		type nat hook postrouting priority srcnat; policy accept;
-		iifname "@LAN_DEV@" oifname "tun0" masquerade
+		iifname "@LAN_DEV@" oifname "tun0" counter masquerade
 	}
 }

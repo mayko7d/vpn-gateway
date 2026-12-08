@@ -59,7 +59,115 @@ prompt() { # prompt VAR "pregunta" ["default"] ["hide"]
   printf -v "$__var" '%s' "$__val"
 }
 
-[ "$(id -u)" -eq0 ] || die "Ejecuta como root (sudo)."
+[ "$(id -u)" -eq 0 ] || die "Ejecuta como root (sudo)."
+
+# ===========================================================================
+# MODO HOST (Proxmox): detectado si existe pct y NO estamos en un contenedor.
+# Crea el contenedor (IPs persistentes + TUN automatico + arranque) y lanza
+# la instalacion DENTRO con --instalar (las respuestas van por este terminal).
+# Si no hay pct (estamos dentro de un contenedor) -> modo instalador normal.
+# ===========================================================================
+if [ "${1:-}" != "--instalar" ] && command -v pct >/dev/null 2>&1 \
+   && ! systemd-detect-virt 2>/dev/null | grep -q lxc; then
+  echo
+  echo "=== Modo HOST detectado (Proxmox) — creacion completa del gateway ==="
+  echo
+  prompt VMID "VMID del nuevo contenedor (num, libre)" ""
+  [[ "${VMID:-}" =~ ^[0-9]+$ ]] || die "VMID invalido: '$VMID'"
+  if pct status "$VMID" >/dev/null 2>&1; then
+    die "El VMID $VMID ya existe (pct status OK). Elige otro."
+  fi
+  prompt CTHOST "Hostname" "vpn-gateway"
+
+  prompt BR0 "Bridge para eth0 (uplink/internet)" "vmbr0"
+  GW_DEF=$(ip route show default 2>/dev/null | awk '/default/{print $3; exit}')
+  prompt GW "Gateway para eth0 (vacio = el del host: ${GW_DEF:-ninguno})" "${GW_DEF:-}"
+  prompt IP0 "IP uplink del contenedor en CIDR (ej. 192.168.27.16/24)" ""
+  [ -n "${IP0:-}" ] || die "Falta la IP uplink (CIDR)."
+  prompt BR1 "Bridge para eth1 (LAN hacia RouterOS)" "vmbr1"
+  prompt IP1 "IP LAN del contenedor en CIDR (ej. 192.168.137.1/24)" "192.168.137.1/24"
+
+  prompt MEM    "RAM (MB)" "1024"
+  prompt SWAP   "Swap (MB)" "512"
+  prompt CORES  "vCores" "2"
+  prompt ROOTGB "Disco root (GB)" "8"
+
+  # anti-IP-duplicada ANTES de crear (el incidente de la .15)
+  IP0_ADDR=${IP0%%/*}
+  if command -v arping >/dev/null 2>&1; then
+    DUPN=$(arping -D -I "$BR0" -c 2 -w 3 "$IP0_ADDR" 2>/dev/null | awk '/Received/ {print $2}' || true)
+    if [ -n "$DUPN" ] && [ "$DUPN" -gt 0 ]; then
+      warn "IP DUPLICADA: otro dispositivo ya responde por $IP0_ADDR en $BR0."
+      prompt DUP_OK "¿Ya esta corregido en la red? Continuar? (s/N)" "N"
+      [[ "$DUP_OK" =~ ^[sS] ]] || die "Corrige la IP y vuelve a ejecutar."
+    else
+      ok "Sin IP duplicada para $IP0_ADDR"
+    fi
+  else
+    warn "arping no disponible: validacion de duplicados omitida (apt install iputils-arping)"
+  fi
+
+  STORE_DEF=$(pvesm status --content rootfs 2>/dev/null | awk 'NR>1 && $3=="active"{print $1; exit}')
+  prompt STORAGE "Storage para rootfs y template" "${STORE_DEF:-local-lvm}"
+  pveam update >/dev/null 2>&1 || true
+  AVAIL=$(pveam available --section system 2>/dev/null | awk '/debian-13-standard/{print $1}' | tail -1 || true)
+  [ -n "$AVAIL" ] || AVAIL=$(pveam available --section system 2>/dev/null | awk '/debian-1[23]-standard/{print $1}' | tail -1 || true)
+  [ -n "$AVAIL" ] || die "No hay templates Debian disponibles en pveam."
+  if ! pveam list "$STORAGE" 2>/dev/null | grep -q "$AVAIL"; then
+    ok "Descargando template $AVAIL en $STORAGE ..."
+    pveam download "$STORAGE" "$AVAIL"
+  fi
+  TPL="$STORAGE:vztmpl/$AVAIL"
+
+  NET0="name=eth0,bridge=$BR0,ip=$IP0"
+  [ -n "${GW:-}" ] && NET0="$NET0,gw=$GW"
+  ok "Creando contenedor $VMID ($CTHOST): eth0=$IP0 · eth1=$IP1"
+  pct create "$VMID" "$TPL" --hostname "$CTHOST" \
+    --net0 "$NET0" --net1 "name=eth1,bridge=$BR1,ip=$IP1" \
+    --memory "$MEM" --swap "$SWAP" --cores "$CORES" \
+    --rootfs "$STORAGE:$ROOTGB" --ostype debian
+  pct set "$VMID" -dev0 /dev/net/tun
+  ok "TUN habilitado (-dev0) · IPs persistidas en pct config (no cambian al reiniciar)"
+  pct start "$VMID"
+  ok "Contenedor arrancado (esperando servicios de red...)"
+  sleep 5
+
+  # llevar ESTE mismo script al contenedor (autocontenido, con los archivos embebidos)
+  SELF="${BASH_SOURCE[0]:-}"
+  SELF="$(readlink -f "$SELF" 2>/dev/null || echo "$SELF")"
+  if [ -f "$SELF" ]; then
+    SRC="$SELF"
+  else
+    prompt PANEL_URL "URL del panel para bajarse install.sh" "http://192.168.27.16:8080"
+    SRC="/tmp/vpn-setup-$$.sh"
+    curl -fsSL "$PANEL_URL/install.sh" -o "$SRC" \
+      || die "No se pudo descargar $PANEL_URL/install.sh"
+  fi
+  pct push "$VMID" "$SRC" /root/install.sh 0755
+  ok "install.sh dentro del contenedor"
+
+  while true; do
+    prompt OVPN_HOST "Ruta del .ovpn de Proton en ESTE host" ""
+    if [ -f "${OVPN_HOST:-}" ]; then break; fi
+    err "No existe: ${OVPN_HOST:-"(vacio)"}"
+  done
+  pct push "$VMID" "$OVPN_HOST" /root/client.ovpn 0600
+  ok ".ovpn copiado al contenedor"
+
+  echo
+  echo "=== Instalador DENTRO del contenedor (responde aqui mismo) ==="
+  echo "    eth0/eth1 y el .ovpn vienen dados; faltan: proxy, credenciales y panel"
+  echo "--------------------------------------------------------------------"
+  pct exec "$VMID" -- env WAN=eth0 LAN=eth1 OVPN=/root/client.ovpn bash /root/install.sh --instalar
+  echo "--------------------------------------------------------------------"
+  CTIP=$(pct exec "$VMID" -- sh -c 'ip -4 -o addr show dev eth0 | awk "{print \$4}"' | cut -d/ -f1)
+  echo
+  ok "TODO LISTO — contenedor $VMID ($CTHOST) con el gateway VPN dentro"
+  echo "    Panel : http://${CTIP}:8080"
+  echo "    TUN   : habilitado en pct config"
+  echo "    Verif : pct exec $VMID -- journalctl -u protonvpn -n 20 --no-pager"
+  exit 0
+fi
 
 # --------------------------------------------------- archivos (locales o embebidos)
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]:-.}")" && pwd 2>/dev/null || pwd)"
@@ -477,24 +585,32 @@ def healthz():
     return "ok\n"
 
 
-@app.get("/install.sh")
-def serve_install():
-    """Instalador autocontenido servido por el propio panel (bootstrap LAN).
-
-    raw.githubusercontent.com está bloqueado en esta red, así que el panel es
-    la fuente primaria: curl -fsSL http://<ip-panel>:8080/install.sh | sudo bash
-    """
+def _serve_script(name):
+    """Sirve un script del panel (bootstrap sin GitHub — raw está bloqueado)."""
     try:
-        with open("/opt/vpn-admin/install.sh", "rb") as f:
+        with open("/opt/vpn-admin/" + name, "rb") as f:
             data = f.read()
         return Response(
             data,
             mimetype="text/x-sh",
-            headers={"Content-Disposition": "attachment; filename=install.sh"},
+            headers={"Content-Disposition": "attachment; filename=" + name},
         )
     except OSError:
-        return Response("# install.sh no disponible\n", status=404,
+        return Response("# %s no disponible\n" % name, status=404,
                         mimetype="text/plain")
+
+
+@app.get("/install.sh")
+def serve_install():
+    """Instalador autocontenido con DOS modos:
+
+    - En el HOST de Proxmox (donde existe pct): crea el contenedor (IPs
+      persistentes, TUN -dev0, arranque) y lanza la instalacion dentro.
+    - Dentro de un contenedor: solo instala el gateway.
+
+    curl -fsSL http://<ip-panel>:8080/install.sh | sudo bash
+    """
+    return _serve_script("install.sh")
 
 
 @app.get("/")
@@ -928,9 +1044,8 @@ flush ruleset
 
 # ---------------------------------------------------------------------------
 # Gateway VPN — filtrado
-#   @WAN_DEV@ = uplink (Internet / acceso al proxy)
-#   @LAN_DEV@ = LAN (hacia RouterOS)
-#   tun0      = túnel Proton VPN
+#   eth0 = uplink (192.168.27.15)      eth1 = LAN RouterOS (192.165.233.1)
+#   tun0 = túnel Proton VPN
 # ---------------------------------------------------------------------------
 table inet filter {
 	chain input {
@@ -940,19 +1055,25 @@ table inet filter {
 	chain forward {
 		type filter hook forward priority filter; policy accept;
 
-		# LAN (@LAN_DEV@) -> túnel VPN (tun0): permitir nuevos y establecidos
-		iifname "@LAN_DEV@" oifname "tun0" ct state new,established,related accept
+		# IPv6: el tunel no tiene prefijo v6 -> rechazo RAPIDO con ICMPv6
+		# para que las apps caigan a IPv4 al instante (si no, el kernel los
+		# descarta en silencio y los clientes retransmiten sin parar).
+		iifname "@LAN_DEV@" oifname "tun0" meta nfproto ipv6 counter reject with icmpv6 admin-prohibited
+		iifname "tun0" oifname "@LAN_DEV@" meta nfproto ipv6 counter reject with icmpv6 admin-prohibited
 
-		# Túnel (tun0) -> LAN (@LAN_DEV@): respuestas del tráfico ya establecido
-		iifname "tun0" oifname "@LAN_DEV@" ct state established,related accept
+		# LAN (eth1) -> túnel VPN (tun0): permitir nuevos y establecidos
+		iifname "@LAN_DEV@" oifname "tun0" ct state new,established,related counter accept
 
-		# Red de gestión: la LAN puede alcanzar el uplink solo hacia la subred
-		# local (p. ej. RouterOS -> servicios del host), nunca hacia Internet.
-		iifname "@LAN_DEV@" oifname "@WAN_DEV@" ip daddr @MGMT_NET@ accept
+		# Túnel (tun0) -> LAN (eth1): respuestas del tráfico ya establecido
+		iifname "tun0" oifname "@LAN_DEV@" ct state established,related counter accept
+
+		# Red de gestión: la LAN puede alcanzar eth0 solo hacia la subred local
+		# (p. ej. RouterOS -> servicios del host Proxmox), nunca hacia Internet.
+		iifname "@LAN_DEV@" oifname "@WAN_DEV@" ip daddr @MGMT_NET@ counter accept
 
 		# Anti-fuga (fail-closed): sin VPN no hay salida hacia el uplink.
-		# Si tun0 está caído, el tráfico de la LAN no sale por @WAN_DEV@.
-		iifname "@LAN_DEV@" oifname "@WAN_DEV@" drop
+		# Si tun0 está caído, el tráfico de la LAN no sale por eth0.
+		iifname "@LAN_DEV@" oifname "@WAN_DEV@" counter drop
 	}
 
 	chain output {
@@ -966,7 +1087,7 @@ table inet filter {
 table ip nat {
 	chain postrouting {
 		type nat hook postrouting priority srcnat; policy accept;
-		iifname "@LAN_DEV@" oifname "tun0" masquerade
+		iifname "@LAN_DEV@" oifname "tun0" counter masquerade
 	}
 }
 EOF_nftables_conf_template

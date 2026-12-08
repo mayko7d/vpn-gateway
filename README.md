@@ -52,21 +52,32 @@ git clone https://github.com/mayko7d/vpn-gateway.git && cd vpn-gateway && sudo .
 
 ---
 
-## Crear el contenedor desde cero (host de Proxmox — un solo comando)
+## Todo-en-uno: UN solo `install.sh` con DOS modos
+
+El script **detecta dónde corre** y aplica todo lo necesario:
+
+### A) En el HOST de Proxmox → crea el contenedor y monta el gateway dentro
 
 ```bash
-curl -fsSL http://192.168.27.16:8080/crear-contenedor.sh | sudo bash
+curl -fsSL http://192.168.27.16:8080/install.sh -o /tmp/setup.sh && sudo bash /tmp/setup.sh
 ```
 
-Se ejecuta **en el host** (usa `pct`/`pveam`) y hace todo el ciclo:
+(En el host se usa la forma con `-o` porque el script debe **empujarse a sí mismo**
+dentro del contenedor; si tienes el checkout: `sudo ./install.sh`)
 
-1. Pregunta VMID, hostname, **bridges, IP uplink + gateway e IP LAN** — las IP
-   quedan **persistidas en la config de pct** → no cambian ni se duplican al reiniciar
-2. RAM/swap/vCores/disco/storage; descarga el template Debian si falta
-3. `pct create` + **`pct set <VMID> -dev0 /dev/net/tun`** (TUN automático) + `pct start`
-4. Sube el `install.sh` (autocontenido) y el `.ovpn` al contenedor
-5. Lanza el instalador dentro con `pct exec` — red y `.ovpn` vienen dados;
-   proxy, credenciales Proton y panel se responden **en el mismo terminal**
+1. Pregunta VMID, hostname, **bridges, IP uplink + gateway e IP LAN**, RAM/disco/storage
+2. Valida **IP duplicada** (`arping -D`) *antes* de crear
+3. `pct create` (IPs **persistidas** en pct config → no cambian ni se duplican
+   al reiniciar) + `pct set -dev0 /dev/net/tun` + `pct start`
+4. Sube este mismo script (autocontenido) y el `.ovpn` al contenedor
+5. Lanza `install.sh --instalar` dentro vía `pct exec`: red y `.ovpn` vienen
+   dados; **proxy, credenciales Proton y panel se responden en el mismo terminal**
+
+### B) Dentro de un contenedor ya creado → solo instala el gateway
+
+```bash
+curl -fsSL http://192.168.27.16:8080/install.sh | sudo bash
+```
 
 > **TUN en varios contenedores**: `/dev/net/tun` es un dispositivo "fábrica"
 > (carácter `10,200`), no una interfaz exclusiva — se puede asignar con
