@@ -52,6 +52,30 @@ git clone https://github.com/mayko7d/vpn-gateway.git && cd vpn-gateway && sudo .
 
 ---
 
+## Crear el contenedor desde cero (host de Proxmox — un solo comando)
+
+```bash
+curl -fsSL http://192.168.27.16:8080/crear-contenedor.sh | sudo bash
+```
+
+Se ejecuta **en el host** (usa `pct`/`pveam`) y hace todo el ciclo:
+
+1. Pregunta VMID, hostname, **bridges, IP uplink + gateway e IP LAN** — las IP
+   quedan **persistidas en la config de pct** → no cambian ni se duplican al reiniciar
+2. RAM/swap/vCores/disco/storage; descarga el template Debian si falta
+3. `pct create` + **`pct set <VMID> -dev0 /dev/net/tun`** (TUN automático) + `pct start`
+4. Sube el `install.sh` (autocontenido) y el `.ovpn` al contenedor
+5. Lanza el instalador dentro con `pct exec` — red y `.ovpn` vienen dados;
+   proxy, credenciales Proton y panel se responden **en el mismo terminal**
+
+> **TUN en varios contenedores**: `/dev/net/tun` es un dispositivo "fábrica"
+> (carácter `10,200`), no una interfaz exclusiva — se puede asignar con
+> `-dev0` a **todos** los contenedores que lo necesiten; cada uno crea su
+> propio `tun0` en su namespace aislado (cero conflicto). Lo que **no** se
+> puede compartir es una IP ni una NIC física (eso sí choca).
+
+---
+
 ## 1. Objetivo
 
 1. Conectar este equipo a **Proton VPN** usando un **perfil OpenVPN (TCP)** a través de un **proxy HTTP**.

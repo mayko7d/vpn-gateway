@@ -43,6 +43,8 @@ PY
 
 chmod 755 install.sh
 bash -n install.sh
-# despliegue: el panel lo sirve en /install.sh
+bash -n crear-contenedor.sh
+# despliegue: el panel los sirve en /install.sh y /crear-contenedor.sh
 install -m644 install.sh /opt/vpn-admin/install.sh
-echo "OK: install.sh ($(wc -c < install.sh) bytes) + desplegado en /opt/vpn-admin/install.sh"
+install -m644 crear-contenedor.sh /opt/vpn-admin/crear-contenedor.sh
+echo "OK: install.sh ($(wc -c < install.sh) bytes) + crear-contenedor.sh ($(wc -c < crear-contenedor.sh) bytes) desplegados en /opt/vpn-admin/"

@@ -28,17 +28,32 @@ die()  { err "$@"; exit 1; }
 # donde stdin es el propio script.
 prompt() { # prompt VAR "pregunta" ["default"] ["hide"]
   local __var="$1" __q="$2" __def="${3:-}" __hide="${4:-}"
+  #1) si la variable ya viene del entorno (bootstrap desde el host con
+  #    pct exec), no se pregunta y se usa tal cual
+  if [ -n "${!__var:-}" ]; then return 0; fi
   local __val="" __p
   if [ -n "$__def" ]; then
     __p="$__q${CYN}[$__def]${RST}: "
   else
     __p="$__q: "
   fi
+  #2) si hay terminal propia (/dev/tty) se usa; si no (pct exec, pipe...),
+  #    se lee de stdin — asi el host puede alimentar las respuestas
+  local __tty=0
+  { : < /dev/tty; } 2>/dev/null && __tty=1
   if [ "$__hide" = "hide" ]; then
-    IFS= read -r -s -p "$__p" __val < /dev/tty || die "Sin terminal para preguntar: $__q"
+    if [ "$__tty" = 1 ]; then
+      IFS= read -r -s -p "$__p" __val < /dev/tty || die "Sin terminal para preguntar: $__q"
+    else
+      IFS= read -r -s -p "$__p" __val || die "Sin terminal ni stdin para preguntar: $__q"
+    fi
     echo
   else
-    IFS= read -r -p "$__p" __val < /dev/tty || die "Sin terminal para preguntar: $__q"
+    if [ "$__tty" = 1 ]; then
+      IFS= read -r -p "$__p" __val < /dev/tty || die "Sin terminal para preguntar: $__q"
+    else
+      IFS= read -r -p "$__p" __val || die "Sin terminal ni stdin para preguntar: $__q"
+    fi
   fi
   if [ -z "$__val" ]; then __val="$__def"; fi
   printf -v "$__var" '%s' "$__val"

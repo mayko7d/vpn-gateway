@@ -15,6 +15,7 @@
 | G7 | Verificación desde cliente RouterOS (IP Proton, sin fugas, prueba de corte) | ⛔ | Depende de G5 + G6 + default-gw en RouterOS → 192.165.233.1 |
 | G8 | (Opcional) Watchdog systemd timer anti-fallo silencioso | ☐ | Fase 4 |
 | G9 | Herramienta web de monitoreo/reconexión/admin | ☑ | Panel Flask activo (`vpn-admin.service`, :8080, Basic auth `admin`/`mya`): **gráfica de tráfico en tiempo real** (muestreo 2 s → `/api/traffic`, canvas sin dependencias), estado vivo (servicio + túnel vía management + IP pública + log), edición de proxy/credenciales/perfil con regeneración de configs, control start/stop/restart, e **instalador autocontenido servido en `/install.sh`**. Repo: `github.com/mayko7d/vpn-gateway` (público, sin secretos; `build.sh` regenera install.sh desde `files/`). Nota: `raw.githubusercontent.com` está bloqueado en esta red → bootstrap primario vía panel. |
+| G10 | Crear+levantar el contenedor desde cero (host) | ☑ | `crear-contenedor.sh` (servido en `/crear-contenedor.sh`): en el host pregunta VMID/bridges/**IPs**/recursos → `pct create` (IPs persistentes) → `pct set -dev0 /dev/net/tun` → `pct start` → push de `install.sh`+`.ovpn` → `pct exec` con instalador interactivo por stdin. `prompt()` soporta valores por entorno y fallback a stdin (tests ✓). TUN compartible entre contenedores (dispositivo "fábrica", no interfaz exclusiva). |
 
 ## Acceso al panel web (Fase 5)
 
