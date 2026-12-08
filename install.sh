@@ -967,8 +967,8 @@ echo
 echo "--- Paquetes ---"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq || warn "apt-get update con avisos (continuando)"
-apt-get install -y -qq openvpn python3-flask curl \
-  || die "No se pudieron instalar openvpn/python3-flask/curl"
+apt-get install -y -qq openvpn python3-flask curl iputils-arping \
+  || die "No se pudieron instalar openvpn/python3-flask/curl/arping"
 ok "openvpn, python3-flask, curl instalados"
 
 # ---------------------------------------------------------------------- red
@@ -985,6 +985,24 @@ printf 'WAN=%s\nLAN=%s\n' "$WAN" "$LAN" > /etc/vpn-gateway.conf
 chmod 600 /etc/vpn-gateway.conf
 MGMT_NET=$(python3 -c 'import ipaddress,sys;print(ipaddress.ip_network(sys.argv[1],strict=False))' "$WAN_IP")
 ok "uplink=$WAN ($WAN_IP) · LAN=$LAN (${LAN_IP:-sin IPv4 aun}) · gestion=$MGMT_NET"
+echo "    Nota: la IP la asigna el HOST antes de ejecutar este script"
+echo "    (p.ej. Proxmox: pct set <VMID> -net0 name=eth0,bridge=<bridge>,ip=${WAN_IP%%/*}/24)."
+echo "    Aqui NO se cambia, para que no se pierda al reiniciar."
+
+# Validacion anti-incidente: ¿otro dispositivo en la red tiene NUESTRA IP?
+# (IP duplicada = caché ARP de los clientes hacia la MAC equivocada = "web caida")
+DUPN=$(arping -D -I "$WAN" -c 2 -w 3 "${WAN_IP%%/*}" 2>/dev/null | awk '/Received/ {print $2}')
+if [ -n "$DUPN" ] && [ "$DUPN" -gt 0 ]; then
+  warn "IP DUPLICADA en la red: otro dispositivo responde por ${WAN_IP%%/*} !"
+  warn "Sintoma: los clientes envian tus paquetes a la MAC equivocada y el"
+  warn "servicio parece caido aunque este vivo."
+  prompt DUP_OK "¿Ya corregiste la IP en el host? Continuar igualmente? (s/N)" "N"
+  if [[ ! "$DUP_OK" =~ ^[sS] ]]; then
+    die "Corrige la IP en el host (pct set ... ip=...) y vuelve a ejecutar el script."
+  fi
+elif [ -n "$DUPN" ]; then
+  ok "Sin IP duplicada para ${WAN_IP%%/*}"
+fi
 
 # ---------------------------------------------------------------------- TUN
 echo
